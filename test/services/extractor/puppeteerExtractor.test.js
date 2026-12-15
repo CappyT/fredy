@@ -5,21 +5,19 @@
 
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
-// Mock both engines' launchers so no real Chromium binary is needed and we can
-// assert which options get forwarded to them.
-const { launchMock, serveMock, connectMock, usesClearcoteMock, downloadMock, engineSupportsSwitchMock } = vi.hoisted(
-  () => ({
-    launchMock: vi.fn(),
-    serveMock: vi.fn(),
-    connectMock: vi.fn(),
-    usesClearcoteMock: vi.fn(() => false),
-    downloadMock: vi.fn(async () => '/cache/clearcote/chrome'),
-    engineSupportsSwitchMock: vi.fn(() => true),
-  }),
-);
-
-vi.mock('cloakbrowser/puppeteer', () => ({
-  launch: launchMock,
+// Mock Clearcote's server and Puppeteer's connect so no real Chromium binary is needed and we can
+// assert which options get forwarded.
+const { serveMock, connectMock, downloadMock, engineSupportsSwitchMock, loggerMock } = vi.hoisted(() => ({
+  serveMock: vi.fn(),
+  connectMock: vi.fn(),
+  downloadMock: vi.fn(async () => '/cache/clearcote/chrome'),
+  engineSupportsSwitchMock: vi.fn(() => true),
+  loggerMock: {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
 }));
 
 // The real toProxySpec: how it reads credentials out of the URL is part of what is under test.
@@ -34,17 +32,26 @@ vi.mock('puppeteer-core', () => ({
   default: { connect: connectMock },
 }));
 
-vi.mock('../../../lib/services/extractor/browserEngine.js', () => ({
-  usesClearcote: usesClearcoteMock,
-  browserEngineName: () => (usesClearcoteMock() ? 'Clearcote' : 'CloakBrowser'),
+vi.mock('../../../lib/services/logger.js', () => ({
+  default: loggerMock,
 }));
 
-const { launchBrowser, closeBrowser, newIsolatedPage } =
-  await import('../../../lib/services/extractor/puppeteerExtractor.js');
+const { setDebug } = await import('../../../lib/services/extractor/utils.js');
+const {
+  default: execute,
+  launchBrowser,
+  closeBrowser,
+  newIsolatedPage,
+} = await import('../../../lib/services/extractor/puppeteerExtractor.js');
 
 /** @param {string} platform the value `process.platform` should report */
 function pretendPlatform(platform) {
   Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+}
+
+/** @param {string} arch the value `process.arch` should report */
+function pretendArch(arch) {
+  Object.defineProperty(process, 'arch', { value: arch, configurable: true });
 }
 
 /**
@@ -56,183 +63,13 @@ function createServer() {
   return { cdpUrl: 'http://127.0.0.1:9333', close: vi.fn(async () => {}) };
 }
 
-/**
- * Builds a browser test double around a fake Chromium child process.
- *
- * @param {object} [options]
- * @param {boolean} [options.closeFails] let `close()` reject, as it does once the CDP connection died
- * @param {boolean} [options.alive] whether the child process is still running when `close()` returned
- * @returns {{browser: object, childProcess: object, close: import('vitest').Mock}}
- */
-function createBrowser({ closeFails = false, alive = true } = {}) {
-  const childProcess = {
-    pid: 4711,
-    exitCode: alive ? null : 0,
-    signalCode: null,
-    kill: vi.fn(() => true),
-  };
-  const close = vi.fn(async () => {
-    if (closeFails) throw new Error('Connection closed');
-  });
-  return { browser: { close, process: () => childProcess }, childProcess, close };
-}
-
-describe('launchBrowser proxy forwarding', () => {
-  beforeEach(() => {
-    usesClearcoteMock.mockReturnValue(false);
-    launchMock.mockReset();
-    launchMock.mockResolvedValue({ close: async () => {} });
-  });
-
-  it('forwards proxyUrl to CloakBrowser as the proxy option', async () => {
-    await launchBrowser('https://www.immowelt.de/', { proxyUrl: 'http://user:pass@host:8080' });
-
-    expect(launchMock).toHaveBeenCalledTimes(1);
-    expect(launchMock.mock.calls[0][0]).toMatchObject({ proxy: 'http://user:pass@host:8080' });
-  });
-
-  it('does not set a proxy when no proxyUrl is given', async () => {
-    await launchBrowser('https://www.immowelt.de/', {});
-
-    expect(launchMock).toHaveBeenCalledTimes(1);
-    expect(launchMock.mock.calls[0][0].proxy).toBeUndefined();
-  });
-});
-
-/**
- * A browser that records what every isolated page was authenticated with, which is the only place
- * the exit node of a request is decided.
- *
- * @returns {{browser: object, authenticated: Array<{username: string, password: string}>}}
- */
-function recordingBrowser() {
-  const authenticated = [];
-  return {
-    authenticated,
-    browser: {
-      createBrowserContext: async () => ({
-        newPage: async () => ({
-          authenticate: async (auth) => {
-            authenticated.push(auth);
-          },
-        }),
-        close: async () => {},
-      }),
-    },
-  };
-}
-
-/** The password segment that pins one IPRoyal exit node. */
-const sessionIn = (password) => /_session-([^_]*)/.exec(password)?.[1] ?? null;
-
-describe('newIsolatedPage exits', () => {
-  /** A sticky IPRoyal proxy: one exit node per session id, held for five minutes. */
-  const STICKY = 'http://user:secret_country-it_session-hFtcrtN8_lifetime-5m@geo.iproyal.com:12321';
-
-  /**
-   * Launch the browser stub as a real run would, so the proxy url is remembered against it.
-   *
-   * @param {string} proxyUrl
-   * @returns {Promise<{browser: any, authenticated: any[]}>}
-   */
-  async function launched(proxyUrl) {
-    const { browser, authenticated } = recordingBrowser();
-    launchMock.mockReset();
-    launchMock.mockResolvedValue(browser);
-    return { browser: await launchBrowser('https://www.immobiliare.it/', { proxyUrl }), authenticated };
-  }
-
-  it('authenticates a page with the credentials the browser was launched with', async () => {
-    const { browser, authenticated } = await launched(STICKY);
-
-    const opened = await newIsolatedPage(browser);
-
-    expect(authenticated).toEqual([{ username: 'user', password: 'secret_country-it_session-hFtcrtN8_lifetime-5m' }]);
-    expect(opened.exitRotated).toBe(false);
-  });
-
-  it('asks IPRoyal for a new exit by writing a session id it has not seen', async () => {
-    const { browser, authenticated } = await launched(STICKY);
-
-    const first = await newIsolatedPage(browser, { freshExit: true });
-    const second = await newIsolatedPage(browser, { freshExit: true });
-
-    expect(first.exitRotated).toBe(true);
-    expect(second.exitRotated).toBe(true);
-    const sessions = authenticated.map((auth) => sessionIn(auth.password));
-    expect(new Set([...sessions, 'hFtcrtN8']).size).toBe(3);
-    // Everything else the password says stays as it was: a rotation must not move the exit country.
-    for (const auth of authenticated) {
-      expect(auth.username).toBe('user');
-      expect(auth.password).toMatch(/^secret_country-it_session-[A-Za-z0-9]{8}_lifetime-5m$/);
-    }
-  });
-
-  it('leaves a rotating IPRoyal password alone, because every request already gets a new exit', async () => {
-    const { browser, authenticated } = await launched('http://user:secret_country-it@geo.iproyal.com:12321');
-
-    const opened = await newIsolatedPage(browser, { freshExit: true });
-
-    expect(opened.exitRotated).toBe(true);
-    expect(authenticated).toEqual([{ username: 'user', password: 'secret_country-it' }]);
-  });
-
-  it('says so when the proxy is not one whose exit can be steered', async () => {
-    const { browser, authenticated } = await launched('http://user:secret@proxy.example.com:8080');
-
-    const opened = await newIsolatedPage(browser, { freshExit: true });
-
-    expect(opened.exitRotated).toBe(false);
-    expect(authenticated).toEqual([{ username: 'user', password: 'secret' }]);
-  });
-
-  /** Reading the exit address of a refused request has to leave from the address that was refused. */
-  it('reuses credentials handed in rather than rotating again', async () => {
-    const { browser, authenticated } = await launched(STICKY);
-
-    const refused = await newIsolatedPage(browser, { freshExit: true });
-    await newIsolatedPage(browser, { auth: refused.auth });
-
-    expect(authenticated[1]).toEqual(refused.auth);
-  });
-});
-
-describe('launchBrowser fingerprint platform', () => {
+describe('launchBrowser', () => {
   const originalPlatform = process.platform;
+  const originalArch = process.arch;
 
   beforeEach(() => {
-    usesClearcoteMock.mockReturnValue(false);
-    launchMock.mockReset();
-    launchMock.mockResolvedValue({ close: async () => {} });
-  });
-
-  afterEach(() => {
-    pretendPlatform(originalPlatform);
-  });
-
-  it('poses as Linux on a Linux host instead of the Windows default', async () => {
-    pretendPlatform('linux');
-
-    await launchBrowser('https://www.immowelt.de/', {});
-
-    expect(launchMock.mock.calls[0][0].args).toContain('--fingerprint-platform=linux');
-  });
-
-  it("leaves CloakBrowser's own platform choice alone elsewhere", async () => {
-    pretendPlatform('darwin');
-
-    await launchBrowser('https://www.immowelt.de/', {});
-
-    expect(launchMock.mock.calls[0][0].args.some((arg) => arg.startsWith('--fingerprint-platform'))).toBe(false);
-  });
-});
-
-describe('launchBrowser on Clearcote', () => {
-  const originalPlatform = process.platform;
-
-  beforeEach(() => {
-    usesClearcoteMock.mockReturnValue(true);
-    launchMock.mockReset();
+    // The persona depends on the CPU, so the tests must not depend on the machine they run on.
+    pretendArch('x64');
     serveMock.mockReset();
     serveMock.mockImplementation(async () => createServer());
     connectMock.mockReset();
@@ -241,12 +78,12 @@ describe('launchBrowser on Clearcote', () => {
 
   afterEach(() => {
     pretendPlatform(originalPlatform);
+    pretendArch(originalArch);
   });
 
-  it('serves Clearcote and connects Puppeteer to its endpoint instead of launching CloakBrowser', async () => {
+  it('serves Clearcote and connects Puppeteer to its endpoint', async () => {
     const browser = await launchBrowser('https://www.immowelt.de/', {});
 
-    expect(launchMock).not.toHaveBeenCalled();
     expect(serveMock).toHaveBeenCalledTimes(1);
     expect(connectMock).toHaveBeenCalledWith({ browserURL: 'http://127.0.0.1:9333', defaultViewport: null });
     expect(browser).toBe(await connectMock.mock.results[0].value);
@@ -272,11 +109,14 @@ describe('launchBrowser on Clearcote', () => {
     expect(first).not.toBe(second);
   });
 
-  it('forwards proxyUrl as a { server } object, which is the only form Clearcote applies, and none without one', async () => {
+  // Italy fork: the credentials stay out of the launch, so the engine never answers the proxy with the
+  // launch password and every context can send its own (see newIsolatedPage).
+  it('forwards the proxy as a { server } object with host and port only, and none without one', async () => {
+    connectMock.mockImplementation(async () => ({ close: vi.fn(async () => {}), newPage: vi.fn(async () => ({})) }));
     await launchBrowser('https://www.immowelt.de/', { proxyUrl: 'http://user:pass@host:8080' });
     await launchBrowser('https://www.immowelt.de/', {});
 
-    expect(serveMock.mock.calls[0][0].proxy).toEqual({ server: 'http://user:pass@host:8080' });
+    expect(serveMock.mock.calls[0][0].proxy).toEqual({ server: 'http://host:8080' });
     expect(serveMock.mock.calls[1][0].proxy).toBeUndefined();
   });
 
@@ -293,7 +133,7 @@ describe('launchBrowser on Clearcote', () => {
       engineSupportsSwitchMock.mockReset();
     });
 
-    it('leaves the login to an engine that has --proxy-auth', async () => {
+    it('answers the login from every page even when the engine has --proxy-auth', async () => {
       engineSupportsSwitchMock.mockReturnValue(true);
       const { browser, authenticate } = browserWithPages();
       connectMock.mockResolvedValue(browser);
@@ -301,11 +141,11 @@ describe('launchBrowser on Clearcote', () => {
       const launched = await launchBrowser('https://www.immowelt.de/', { proxyUrl: 'http://user:pass@host:8080' });
       await launched.newPage();
 
-      expect(engineSupportsSwitchMock).toHaveBeenCalledWith('/cache/clearcote/chrome', 'proxy-auth');
-      expect(authenticate).not.toHaveBeenCalled();
+      expect(engineSupportsSwitchMock).not.toHaveBeenCalled();
+      expect(authenticate).toHaveBeenCalledWith({ username: 'user', password: 'pass' });
     });
 
-    it('answers the login from every page when the engine cannot, as the macOS build cannot', async () => {
+    it('decodes the login it answers, whatever the engine supports', async () => {
       engineSupportsSwitchMock.mockReturnValue(false);
       const { browser, authenticate, newPage } = browserWithPages();
       connectMock.mockResolvedValue(browser);
@@ -359,6 +199,27 @@ describe('launchBrowser on Clearcote', () => {
     expect(serveMock.mock.calls[1][0].platform).toBeUndefined();
   });
 
+  it('presents a Linux arm64 host as it is, since its Linux persona would claim an x86 CPU', async () => {
+    pretendPlatform('linux');
+    pretendArch('arm64');
+
+    await launchBrowser('https://www.immowelt.de/', {});
+
+    const options = serveMock.mock.calls[0][0];
+    expect(options.fingerprint).toBe('off');
+    expect(options.platform).toBeUndefined();
+    expect(options).toMatchObject({ timezone: 'Europe/Berlin', acceptLanguage: expect.stringMatching(/^de-DE/) });
+  });
+
+  it('keeps the seeded persona on an Apple Silicon Mac, whose build reports its CPU honestly', async () => {
+    pretendPlatform('darwin');
+    pretendArch('arm64');
+
+    await launchBrowser('https://www.immowelt.de/', {});
+
+    expect(serveMock.mock.calls[0][0].fingerprint).not.toBe('off');
+  });
+
   it('stops the server when Puppeteer cannot connect to it', async () => {
     const server = createServer();
     serveMock.mockResolvedValue(server);
@@ -369,9 +230,159 @@ describe('launchBrowser on Clearcote', () => {
   });
 });
 
-describe('closeBrowser on Clearcote', () => {
+/**
+ * A browser that records what every isolated page was authenticated with, which is the only place
+ * the exit node of a request is decided.
+ *
+ * @returns {{browser: object, authenticated: Array<{username: string, password: string}>, contextOptions: any[]}}
+ */
+function recordingBrowser() {
+  const authenticated = [];
+  const contextOptions = [];
+  return {
+    authenticated,
+    contextOptions,
+    browser: {
+      close: vi.fn(async () => {}),
+      newPage: async () => ({ authenticate: async () => {} }),
+      createBrowserContext: async (options) => {
+        contextOptions.push(options);
+        return {
+          newPage: async () => ({
+            authenticate: async (auth) => {
+              authenticated.push(auth);
+            },
+          }),
+          close: async () => {},
+        };
+      },
+    },
+  };
+}
+
+/** The password segment that pins one IPRoyal exit node. */
+const sessionIn = (password) => /_session-([^_]*)/.exec(password)?.[1] ?? null;
+
+// Italy fork: the exit node of a read is chosen by the credentials its context sends, so they have to
+// reach the proxy through page.authenticate and never through the engine.
+describe('newIsolatedPage exits', () => {
+  /** A sticky IPRoyal proxy: one exit node per session id, held for five minutes. */
+  const STICKY = 'http://user:secret_country-it_session-hFtcrtN8_lifetime-5m@geo.iproyal.com:12321';
+
   beforeEach(() => {
-    usesClearcoteMock.mockReturnValue(true);
+    pretendArch('x64');
+    serveMock.mockReset();
+    serveMock.mockImplementation(async () => createServer());
+    connectMock.mockReset();
+    engineSupportsSwitchMock.mockReset();
+    engineSupportsSwitchMock.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    pretendArch(process.arch);
+  });
+
+  /**
+   * Launch the browser stub as a real run would, so the proxy url is remembered against it.
+   *
+   * @param {string} proxyUrl
+   * @returns {Promise<{browser: any, authenticated: any[], contextOptions: any[]}>}
+   */
+  async function launched(proxyUrl) {
+    const { browser, authenticated, contextOptions } = recordingBrowser();
+    connectMock.mockResolvedValue(browser);
+    return { browser: await launchBrowser('https://www.immobiliare.it/', { proxyUrl }), authenticated, contextOptions };
+  }
+
+  it('hands the engine the proxy host and port and none of the credentials', async () => {
+    await launched(STICKY);
+
+    const options = serveMock.mock.calls[0][0];
+    expect(options.proxy).toEqual({ server: 'http://geo.iproyal.com:12321' });
+    expect(JSON.stringify(options)).not.toMatch(/secret|user|proxy-auth/);
+  });
+
+  it('authenticates a page with the credentials the browser was launched with', async () => {
+    const { browser, authenticated } = await launched(STICKY);
+
+    const opened = await newIsolatedPage(browser);
+
+    expect(authenticated).toEqual([{ username: 'user', password: 'secret_country-it_session-hFtcrtN8_lifetime-5m' }]);
+    expect(opened.exitRotated).toBe(false);
+  });
+
+  it('asks IPRoyal for a new exit by writing a session id it has not seen', async () => {
+    const { browser, authenticated } = await launched(STICKY);
+
+    const first = await newIsolatedPage(browser, { freshExit: true });
+    const second = await newIsolatedPage(browser, { freshExit: true });
+
+    expect(first.exitRotated).toBe(true);
+    expect(second.exitRotated).toBe(true);
+    const sessions = authenticated.map((auth) => sessionIn(auth.password));
+    expect(new Set([...sessions, 'hFtcrtN8']).size).toBe(3);
+    // Everything else the password says stays as it was: a rotation must not move the exit country.
+    for (const auth of authenticated) {
+      expect(auth.username).toBe('user');
+      expect(auth.password).toMatch(/^secret_country-it_session-[A-Za-z0-9]{8}_lifetime-5m$/);
+    }
+  });
+
+  it('leaves a rotating IPRoyal password alone, because every request already gets a new exit', async () => {
+    const { browser, authenticated } = await launched('http://user:secret_country-it@geo.iproyal.com:12321');
+
+    const opened = await newIsolatedPage(browser, { freshExit: true });
+
+    expect(opened.exitRotated).toBe(true);
+    expect(authenticated).toEqual([{ username: 'user', password: 'secret_country-it' }]);
+  });
+
+  it('says so when the proxy is not one whose exit can be steered', async () => {
+    const { browser, authenticated } = await launched('http://user:secret@proxy.example.com:8080');
+
+    const opened = await newIsolatedPage(browser, { freshExit: true });
+
+    expect(opened.exitRotated).toBe(false);
+    expect(authenticated).toEqual([{ username: 'user', password: 'secret' }]);
+  });
+
+  it('authenticates nothing for a proxy without credentials', async () => {
+    const { browser, authenticated } = await launched('http://proxy.example.com:8080');
+
+    const opened = await newIsolatedPage(browser, { freshExit: true });
+
+    expect(opened.exitRotated).toBe(false);
+    expect(authenticated).toEqual([]);
+  });
+
+  /** Reading the exit address of a refused request has to leave from the address that was refused. */
+  it('reuses credentials handed in rather than rotating again', async () => {
+    const { browser, authenticated } = await launched(STICKY);
+
+    const refused = await newIsolatedPage(browser, { freshExit: true });
+    await newIsolatedPage(browser, { auth: refused.auth });
+
+    expect(authenticated[1]).toEqual(refused.auth);
+  });
+
+  it('opens the context on the proxy itself for a remote CDP browser, which has no launch args', async () => {
+    const { browser, authenticated, contextOptions } = recordingBrowser();
+    connectMock.mockResolvedValue(browser);
+    const remote = await launchBrowser('https://www.immobiliare.it/', {
+      browserCdpUrl: 'http://browser-host:9222',
+      proxyUrl: STICKY,
+    });
+    contextOptions.length = 0;
+
+    await newIsolatedPage(remote);
+
+    expect(contextOptions).toEqual([{ proxyServer: 'http://geo.iproyal.com:12321' }]);
+    expect(authenticated).toEqual([{ username: 'user', password: 'secret_country-it_session-hFtcrtN8_lifetime-5m' }]);
+  });
+});
+
+describe('closeBrowser', () => {
+  beforeEach(() => {
     serveMock.mockReset();
     connectMock.mockReset();
   });
@@ -415,65 +426,438 @@ describe('closeBrowser on Clearcote', () => {
 
     expect(server.close).toHaveBeenCalledTimes(1);
   });
-});
-
-describe('closeBrowser', () => {
-  /** @type {import('vitest').MockInstance} */
-  let killSpy;
-
-  beforeEach(() => {
-    killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
-  });
-
-  afterEach(() => {
-    killSpy.mockRestore();
-  });
 
   it('does nothing when there is no browser', async () => {
     await expect(closeBrowser(null)).resolves.toBeUndefined();
-    expect(killSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('remote CDP browser (browserCdpUrl)', () => {
+  /** Builds a remote browser test double with an isolated BrowserContext. */
+  function createRemoteBrowser({ contextCloseFails = false, gotoImpl } = {}) {
+    const authenticate = vi.fn(async () => {});
+    const contextPage = {
+      authenticate,
+      goto: vi.fn(gotoImpl ?? (async () => ({ status: () => 200 }))),
+      content: vi.fn(async () => '<html><body>ok</body></html>'),
+      close: vi.fn(async () => {}),
+    };
+    const context = {
+      newPage: vi.fn(async () => contextPage),
+      close: vi.fn(async () => {
+        if (contextCloseFails) throw new Error('Target closed');
+      }),
+    };
+    const browser = {
+      createBrowserContext: vi.fn(async () => context),
+      newPage: vi.fn(async () => {
+        throw new Error('default context newPage must not be used');
+      }),
+      close: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+    };
+    return { browser, context, contextPage, authenticate };
+  }
+
+  beforeEach(() => {
+    serveMock.mockReset();
+    serveMock.mockImplementation(async () => createServer());
+    connectMock.mockReset();
+    loggerMock.debug.mockReset();
+    loggerMock.info.mockReset();
+    loggerMock.warn.mockReset();
+    loggerMock.error.mockReset();
   });
 
-  it('closes the browser and does not signal a process that already exited', async () => {
-    const { browser, childProcess, close } = createBrowser({ alive: false });
-
-    await closeBrowser(browser);
-
-    expect(close).toHaveBeenCalledTimes(1);
-    expect(killSpy).not.toHaveBeenCalled();
-    expect(childProcess.kill).not.toHaveBeenCalled();
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it('kills the process group when close() rejected and Chromium is still running', async () => {
-    const { browser, childProcess } = createBrowser({ closeFails: true });
+  it('connects to an HTTP browserCdpUrl, routes pages through an isolated BrowserContext, and logs redacted endpoint', async () => {
+    const { browser, context, contextPage } = createRemoteBrowser();
+    connectMock.mockResolvedValue(browser);
 
-    await closeBrowser(browser);
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222/?token=CANARY_SECRET',
+    });
+    const page = await launched.newPage();
 
-    // negative pid = the detached process group, so the helper processes go down with the browser
-    expect(killSpy).toHaveBeenCalledWith(-4711, 'SIGKILL');
-    expect(childProcess.kill).not.toHaveBeenCalled();
+    expect(connectMock).toHaveBeenCalledWith({
+      browserURL: 'http://browser-host:9222/?token=CANARY_SECRET',
+      defaultViewport: null,
+    });
+    expect(serveMock).not.toHaveBeenCalled();
+    expect(browser.createBrowserContext).toHaveBeenCalledWith(undefined);
+    expect(context.newPage).toHaveBeenCalledTimes(1);
+    expect(page).toBe(contextPage);
+    expect(loggerMock.info).toHaveBeenCalledTimes(1);
+    const infoLine = loggerMock.info.mock.calls[0].join(' ');
+    expect(infoLine).toContain('http://browser-host:9222/');
+    expect(infoLine).not.toContain('CANARY_SECRET');
   });
 
-  it('falls back to killing the single process when there is no process group', async () => {
-    const { browser, childProcess } = createBrowser({ closeFails: true });
-    killSpy.mockImplementation(() => {
-      throw new Error('ESRCH');
+  it('connects to a WebSocket browserCdpUrl via browserWSEndpoint without leaking credentials in info logs', async () => {
+    const { browser } = createRemoteBrowser();
+    connectMock.mockResolvedValue(browser);
+
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'ws://user:CANARY_PASS@browser-host:9222/devtools/browser/abc?token=CANARY_SECRET',
     });
 
-    await closeBrowser(browser);
-
-    expect(childProcess.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(connectMock).toHaveBeenCalledWith({
+      browserWSEndpoint: 'ws://user:CANARY_PASS@browser-host:9222/devtools/browser/abc?token=CANARY_SECRET',
+      defaultViewport: null,
+    });
+    const infoLine = loggerMock.info.mock.calls[0].join(' ');
+    expect(infoLine).toContain('ws://browser-host:9222/devtools/browser/abc');
+    expect(infoLine).not.toContain('CANARY_PASS');
+    expect(infoLine).not.toContain('CANARY_SECRET');
   });
 
-  it('swallows a kill that fails because the process is already gone', async () => {
-    const { browser, childProcess } = createBrowser({ closeFails: true });
-    killSpy.mockImplementation(() => {
-      throw new Error('ESRCH');
+  it('closes the isolated context and disconnects without stopping the remote browser, even if closed twice', async () => {
+    const { browser, context } = createRemoteBrowser();
+    connectMock.mockResolvedValue(browser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
     });
-    childProcess.kill.mockImplementation(() => {
-      throw new Error('ESRCH');
+    await closeBrowser(launched);
+    await closeBrowser(launched);
+
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(browser.disconnect).toHaveBeenCalledTimes(2);
+    expect(browser.close).not.toHaveBeenCalled();
+    expect(context.close.mock.invocationCallOrder[0]).toBeLessThan(browser.disconnect.mock.invocationCallOrder[0]);
+  });
+
+  it('still disconnects when closing the remote context fails', async () => {
+    const { browser, context } = createRemoteBrowser({ contextCloseFails: true });
+    connectMock.mockResolvedValue(browser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+    });
+    await expect(closeBrowser(launched)).resolves.toBeUndefined();
+
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(browser.disconnect).toHaveBeenCalledTimes(1);
+    expect(browser.close).not.toHaveBeenCalled();
+  });
+
+  it('forwards HTTP proxy server and credentials to the remote context', async () => {
+    const { browser, authenticate } = createRemoteBrowser();
+    connectMock.mockResolvedValue(browser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+      proxyUrl: 'http://us%40er:p%3Ass@proxy.local:8080',
+    });
+    await launched.newPage();
+
+    expect(browser.createBrowserContext).toHaveBeenCalledWith({ proxyServer: 'http://proxy.local:8080' });
+    expect(authenticate).toHaveBeenCalledWith({ username: 'us@er', password: 'p:ss' });
+  });
+
+  it('checks authenticated SOCKS5 proxy before connecting and logs it as a config limitation, not an outage', async () => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock.mockResolvedValue(localBrowser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+      proxyUrl: 'socks5://user:pass@proxy.local:1080',
     });
 
-    await expect(closeBrowser(browser)).resolves.toBeUndefined();
+    // Only local Clearcote called puppeteer.connect (never the remote endpoint).
+    expect(connectMock).toHaveBeenCalledTimes(1);
+    expect(connectMock).toHaveBeenCalledWith({ browserURL: 'http://127.0.0.1:9333', defaultViewport: null });
+    expect(serveMock).toHaveBeenCalledTimes(1);
+    expect(launched).toBe(localBrowser);
+    const warnLine = loggerMock.warn.mock.calls[0].join(' ');
+    expect(warnLine).toMatch(/SOCKS5/);
+    expect(warnLine).not.toMatch(/unavailable/i);
+  });
+
+  it.each([
+    ['http credentials rejected by fetch', 'http://user:CANARY_PASS@browser-host:9222/?token=CANARY_SECRET'],
+    ['https credentials rejected by fetch', 'https://user:CANARY_PASS@browser-host:9222'],
+    ['unsupported scheme', 'ftp://browser-host:9222'],
+    ['malformed URL with whitespace', 'ws://user:CANARY_PASS@bad host:9222?token=CANARY_SECRET'],
+  ])('rejects invalid browserCdpUrl (%s) before connecting and never logs secrets', async (_label, browserCdpUrl) => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock.mockResolvedValue(localBrowser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', { browserCdpUrl });
+
+    expect(connectMock).toHaveBeenCalledTimes(1);
+    expect(connectMock).toHaveBeenCalledWith({ browserURL: 'http://127.0.0.1:9333', defaultViewport: null });
+    expect(launched).toBe(localBrowser);
+    const warnLine = loggerMock.warn.mock.calls[0].join(' ');
+    expect(warnLine).not.toContain('CANARY_PASS');
+    expect(warnLine).not.toContain('CANARY_SECRET');
+    expect(warnLine).toMatch(/Ignoring invalid remote browser URL/);
+  });
+
+  it('redacts canary tokens and credentials embedded in Puppeteer error.message on fallback', async () => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock
+      .mockRejectedValueOnce(
+        new Error(
+          'Failed to fetch browser webSocket URL from http://127.0.0.1:1/json/version?token=CANARY_SECRET: fetch failed',
+        ),
+      )
+      .mockResolvedValueOnce(localBrowser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://127.0.0.1:1/?token=CANARY_SECRET',
+    });
+
+    expect(serveMock).toHaveBeenCalledTimes(1);
+    expect(launched).toBe(localBrowser);
+    const warnLine = loggerMock.warn.mock.calls[0].join(' ');
+    expect(warnLine).not.toContain('CANARY_SECRET');
+    expect(warnLine).toContain('http://127.0.0.1:1/json/version: fetch failed');
+  });
+
+  it('redacts userinfo embedded in WebSocket error.message on fallback', async () => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock
+      .mockRejectedValueOnce(
+        new Error('Unexpected server response from ws://user:CANARY_PASS@browser-host:9222/ws?token=CANARY_SECRET'),
+      )
+      .mockResolvedValueOnce(localBrowser);
+
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'ws://user:CANARY_PASS@browser-host:9222/ws?token=CANARY_SECRET',
+    });
+
+    const warnLine = loggerMock.warn.mock.calls[0].join(' ');
+    expect(warnLine).not.toContain('CANARY_PASS');
+    expect(warnLine).not.toContain('CANARY_SECRET');
+    expect(warnLine).toContain('ws://browser-host:9222/ws');
+  });
+
+  it('redacts canary tokens with RFC 3986 punctuation (parens, quotes, brackets) in Puppeteer and WS errors', async () => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock
+      .mockRejectedValueOnce(
+        new Error(
+          "Failed to fetch browser webSocket URL from http://127.0.0.1:1/json/version?token=abc)d'e}CANARY_PUNCT: fetch failed",
+        ),
+      )
+      .mockResolvedValueOnce(localBrowser)
+      .mockRejectedValueOnce(
+        new Error(
+          "Unexpected server response from ws://user:p)w'CANARY_WSPW@browser-host:9222/ws?token=x]CANARY_WSTOK",
+        ),
+      )
+      .mockResolvedValueOnce(localBrowser);
+
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: "http://127.0.0.1:1/?token=abc)d'e}CANARY_PUNCT",
+    });
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: "ws://user:p)w'CANARY_WSPW@browser-host:9222/ws?token=x]CANARY_WSTOK",
+    });
+
+    const allWarns = loggerMock.warn.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(allWarns).not.toContain('CANARY_PUNCT');
+    expect(allWarns).not.toContain('CANARY_WSPW');
+    expect(allWarns).not.toContain('CANARY_WSTOK');
+    expect(allWarns).toContain('http://127.0.0.1:1/json/version: fetch failed');
+    expect(allWarns).toContain('ws://browser-host:9222/ws');
+  });
+
+  it('does not garble error text when a WebSocket URL has a short password', async () => {
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock.mockRejectedValueOnce(new Error('Unexpected server response: 401')).mockResolvedValueOnce(localBrowser);
+
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'ws://user:x@browser-host:9222/ws',
+    });
+
+    const warnLine = loggerMock.warn.mock.calls[0].join(' ');
+    expect(warnLine).toContain('Unexpected server response: 401');
+  });
+
+  it('treats whitespace-only proxyUrl as unset and fails fast on malformed proxyUrl before connecting', async () => {
+    const { browser } = createRemoteBrowser();
+    connectMock.mockResolvedValue(browser);
+
+    await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+      proxyUrl: '   ',
+    });
+    expect(browser.createBrowserContext).toHaveBeenCalledWith(undefined);
+
+    connectMock.mockClear();
+    await expect(
+      launchBrowser('https://www.immowelt.de/', {
+        browserCdpUrl: 'http://browser-host:9222',
+        proxyUrl: 'http://[',
+      }),
+    ).rejects.toThrow(/Invalid URL/i);
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(serveMock).not.toHaveBeenCalled();
+    expect(loggerMock.warn).not.toHaveBeenCalled();
+  });
+
+  it('disconnects and falls back to Clearcote when createBrowserContext fails', async () => {
+    const brokenRemote = {
+      createBrowserContext: vi.fn(async () => {
+        throw new Error('Protocol error');
+      }),
+      disconnect: vi.fn(async () => {}),
+    };
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock.mockResolvedValueOnce(brokenRemote).mockResolvedValueOnce(localBrowser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+    });
+
+    expect(brokenRemote.disconnect).toHaveBeenCalledTimes(1);
+    expect(serveMock).toHaveBeenCalledTimes(1);
+    expect(launched).toBe(localBrowser);
+  });
+
+  it('closes the created context and disconnects when setup fails after createBrowserContext', async () => {
+    const context = { close: vi.fn(async () => {}), newPage: vi.fn() };
+    const brokenRemote = Object.defineProperty(
+      {
+        createBrowserContext: vi.fn(async () => context),
+        disconnect: vi.fn(async () => {}),
+      },
+      'newPage',
+      {
+        set() {
+          throw new Error('Cannot redefine newPage');
+        },
+        configurable: true,
+      },
+    );
+    const localBrowser = { close: vi.fn(async () => {}) };
+    connectMock.mockResolvedValueOnce(brokenRemote).mockResolvedValueOnce(localBrowser);
+
+    const launched = await launchBrowser('https://www.immowelt.de/', {
+      browserCdpUrl: 'http://browser-host:9222',
+    });
+
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(brokenRemote.disconnect).toHaveBeenCalledTimes(1);
+    expect(launched).toBe(localBrowser);
+  });
+
+  describe('connectWithTimeout', () => {
+    it('times out a hanging remote connect, falls back to Clearcote, and disconnects a late-resolving browser', async () => {
+      vi.useFakeTimers();
+      let resolveLateConnect;
+      const lateBrowser = { disconnect: vi.fn(async () => {}), close: vi.fn(async () => {}) };
+      const localBrowser = { close: vi.fn(async () => {}) };
+
+      connectMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveLateConnect = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(localBrowser);
+
+      const launchPromise = launchBrowser('https://www.immowelt.de/', {
+        browserCdpUrl: 'http://browser-host:9222',
+      });
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      const launched = await launchPromise;
+
+      expect(launched).toBe(localBrowser);
+      expect(serveMock).toHaveBeenCalledTimes(1);
+      expect(loggerMock.warn.mock.calls[0].join(' ')).toMatch(/Timed out after 3000ms/);
+
+      // Remote connect finishes after we already timed out and fell back.
+      resolveLateConnect(lateBrowser);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(lateBrowser.disconnect).toHaveBeenCalledTimes(1);
+      expect(lateBrowser.close).not.toHaveBeenCalled();
+    });
+
+    it('suppresses a late rejection after timing out without unhandled rejection', async () => {
+      vi.useFakeTimers();
+      let rejectLateConnect;
+      const localBrowser = { close: vi.fn(async () => {}) };
+
+      connectMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectLateConnect = reject;
+            }),
+        )
+        .mockResolvedValueOnce(localBrowser);
+
+      const launchPromise = launchBrowser('https://www.immowelt.de/', {
+        browserCdpUrl: 'http://browser-host:9222',
+      });
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      const launched = await launchPromise;
+      expect(launched).toBe(localBrowser);
+
+      rejectLateConnect(new Error('late ETIMEDOUT'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  });
+
+  describe('execute() engine logging', () => {
+    beforeEach(() => {
+      setDebug({ debug: true });
+    });
+
+    afterEach(() => {
+      setDebug({ debug: false });
+    });
+
+    it('logs remote CDP browser instead of Clearcote on request and error', async () => {
+      const { browser } = createRemoteBrowser({
+        gotoImpl: async () => {
+          throw new Error('Navigation failed');
+        },
+      });
+      connectMock.mockResolvedValue(browser);
+
+      const result = await execute('https://www.immowelt.de/', null, {
+        browserCdpUrl: 'http://browser-host:9222',
+      });
+
+      expect(result).toBeNull();
+      const debugLines = loggerMock.debug.mock.calls.map((c) => c.join(' ')).join('\n');
+      const warnLines = loggerMock.warn.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(debugLines).toContain('using remote CDP browser.');
+      expect(debugLines).not.toContain('using Clearcote.');
+      expect(warnLines).toContain('Error executing with remote CDP browser');
+      expect(warnLines).not.toContain('Error executing with Clearcote');
+    });
+
+    it('still logs Clearcote when running on the local engine', async () => {
+      const localBrowser = {
+        newPage: vi.fn(async () => ({
+          goto: vi.fn(async () => ({ status: () => 200 })),
+          content: vi.fn(async () => '<html><body>ok</body></html>'),
+          close: vi.fn(async () => {}),
+        })),
+        close: vi.fn(async () => {}),
+      };
+      connectMock.mockResolvedValue(localBrowser);
+
+      const result = await execute('https://www.immowelt.de/', null, {});
+
+      expect(result).toContain('ok');
+      const debugLines = loggerMock.debug.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(debugLines).toContain('using Clearcote.');
+      expect(debugLines).not.toContain('remote CDP browser');
+    });
   });
 });

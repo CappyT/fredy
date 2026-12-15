@@ -1,6 +1,6 @@
 <p align="center">
 
-<a href="https://fredy.orange-coding.net/">
+<a href="https://fredy.living/">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/orangecoding/fredy/blob/master/doc/logo_white.png" width="400">
   <source media="(prefers-color-scheme: light)" srcset="https://github.com/orangecoding/fredy/blob/master/doc/logo.png" width="400">
@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://fredy.orange-coding.net/" target="_blank">Website</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="https://fredy-demo.orange-coding.net/" target="_blank">Demo</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://fredy.living/" target="_blank">Website</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://demo.fredy.living/" target="_blank">Demo</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#-quick-start">Quick Start</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#-going-deeper">Docs</a>
 </p>
@@ -25,7 +25,7 @@
 
 # Fredy 🏡 - Your Self-Hosted Real Estate Finder for Europe
 
-**Fredy** watches **33 real estate portals** across 🇩🇪 🇦🇹 🇨🇭 🇪🇸 🇮🇹 🇵🇹 🇫🇷 🇵🇱 for you (e.g. Immoscout,
+**Fredy** watches **36 real estate portals** across 🇩🇪 🇦🇹 🇨🇭 🇪🇸 🇮🇹 🇵🇹 🇫🇷 🇵🇱 🇳🇱 for you (e.g. Immoscout,
 Kleinanzeigen etc), drops duplicates across platforms, and notifies you via **Slack, Telegram,
 Email, ntfy, Discord and more** the moment a new listing appears. Searches are managed from a Web
 UI, and you never see the same listing twice.
@@ -121,9 +121,9 @@ the account ends with the old password.
 
 ## ✨ What you get
 
--   🏠 **33 portals** across 🇩🇪 🇦🇹 🇨🇭 🇪🇸 🇮🇹 🇵🇹 🇫🇷 🇵🇱: ImmoScout24 (Germany and Austria), Immowelt,
-    Kleinanzeigen, WG-Gesucht, willhaben, Flatfox, idealista, Subito, leboncoin, SeLoger and
-    [22 more](doc/providers.md)
+-   🏠 **36 portals** across 🇩🇪 🇦🇹 🇨🇭 🇪🇸 🇮🇹 🇵🇹 🇫🇷 🇵🇱 🇳🇱: ImmoScout24 (Germany and Austria), Immowelt,
+    Kleinanzeigen, WG-Gesucht, willhaben, Flatfox, idealista, Subito, leboncoin, SeLoger, Funda and
+    [24 more](doc/providers.md)
 -   ⚡ **Instant notifications**: Slack, Telegram, Email (SMTP, SendGrid, Mailjet, Resend), ntfy,
     Gotify, Discord, Mattermost, Pushover, Apprise and more
 -   🔄 **Deduplication across platforms**: the same flat advertised on ImmoScout, Immowelt and
@@ -143,7 +143,13 @@ the account ends with the old password.
 -   **Blacklist per job**: listings containing one of its terms are dropped, ignoring case. A plain
     term matches anywhere, also inside longer words. `"tausch"` in double quotes matches only the
     whole word, and `!unbefristet` is an exception the other terms ignore, so `befristet` plus
-    `!unbefristet` drops "befristet bis 2027" but keeps "unbefristet".
+    `!unbefristet` drops "befristet bis 2027" but keeps "unbefristet". On Kleinanzeigen the blacklist
+    also sees the company name a business account shows next to its logo, so `allkauf` drops every ad
+    by "allkauf haus GmbH" and its branches even when the text never names them. Private sellers show
+    no name. The blacklist also sees the ad's "Tauschangebot: Nur Tausch", so `nur tausch` drops
+    swap-only flats even when their text never mentions it. That attribute is only on the ad page, so
+    it needs provider details for Kleinanzeigen and the blacklist applied to the full advert
+    (Settings, Listing details).
 -   **Location exclusions per job**: enter district names or postal codes beside the job's blacklist
     to reject new listings whose address contains them, ignoring case. Each search has its own list.
     Addresses are checked before and after detail enrichment; unknown addresses remain allowed.
@@ -278,7 +284,7 @@ class node_debug,node_mcp toneMint
 
 | Topic | What is in there |
 |---|---|
-| [Providers & scraping](doc/providers.md) | All 33 built-in providers, the Immoscout / idealista / Casa.it / French portal specifics, and residential proxies for when a VPS gets blocked |
+| [Providers & scraping](doc/providers.md) | All 36 built-in providers, the Immoscout / idealista / Casa.it / French / Dutch portal specifics, and residential proxies for when a VPS gets blocked |
 | [Scam detection](doc/scam-detection.md) | The signals, their weights, the languages, and how to overrule Fredy |
 | [Financing calculator](doc/financing.md) | Rent and Annuitätendarlehen, Kaufnebenkosten, Restschuld, the 35 % rule |
 | [Travel time & public transport](doc/travel-time.md) | Addresses and place types, estimated vs exact, route drawing, departure boards, operator settings |
@@ -393,7 +399,7 @@ Because of these conditions Fredy is **source-available, not OSI open source**. 
   bugs, attach a [debug bundle](doc/debugging.md).
 - **An Immoscout search URL Fredy cannot map**: open an issue with the URL, it is usually a one line
   fix.
-- **Try before you install**: the [live demo](https://fredy-demo.orange-coding.net/).
+- **Try before you install**: the [live demo](https://demo.fredy.living/).
 
 ------------------------------------------------------------------------
 

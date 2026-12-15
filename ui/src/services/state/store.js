@@ -448,6 +448,7 @@ export const useFredyState = create(
             sortdir = 'asc',
             filter,
           }) {
+            const ticket = nextTicket('listingsTable');
             try {
               const qryString = queryString.stringify(
                 {
@@ -460,7 +461,6 @@ export const useFredyState = create(
                 },
                 { skipNull: true, skipEmptyString: true },
               );
-              const ticket = nextTicket('listingsTable');
               const response = await xhrGet(`/api/listings/table?${qryString}`);
               if (!isLatest('listingsTable', ticket)) return;
               // `loaded` tells the count of the first answer from the zero the store starts with.
@@ -468,6 +468,13 @@ export const useFredyState = create(
                 listingsData: { ...state.listingsData, ...response.json, loaded: true },
               }));
             } catch (Exception) {
+              // A price bound refused for spanning currencies comes back with the currencies it spans.
+              // Keeping them is what lets the overview pick one and ask again.
+              const refusedCurrencies = Exception?.json?.currencies;
+              if (Array.isArray(refusedCurrencies) && isLatest('listingsTable', ticket)) {
+                set((state) => ({ listingsData: { ...state.listingsData, currencies: refusedCurrencies } }));
+                return;
+              }
               console.error('Error while trying to get resource for api/listings. Error:', Exception);
             }
           },
@@ -827,6 +834,31 @@ export const useFredyState = create(
               }));
             } catch (Exception) {
               console.error('Error while trying to update language setting. Error:', Exception);
+              throw Exception;
+            }
+          },
+          /**
+           * Store the country this user is looking for a home in, or clear it with null.
+           *
+           * The maps and the address search read it from this slice, and the finance surfaces
+           * re-read their summary, because the country picks the purchase rules every ceiling and
+           * verdict chip is computed with.
+           *
+           * @param {string|null} country ISO 3166-1 alpha-2, lowercase.
+           * @returns {Promise<void>}
+           */
+          async setCountry(country) {
+            try {
+              await xhrPost('/api/user/settings/country', { country });
+              set((state) => ({
+                userSettings: {
+                  ...state.userSettings,
+                  settings: { ...state.userSettings.settings, country },
+                },
+              }));
+              await refreshFinanceSummary(set);
+            } catch (Exception) {
+              console.error('Error while trying to update country setting. Error:', Exception);
               throw Exception;
             }
           },

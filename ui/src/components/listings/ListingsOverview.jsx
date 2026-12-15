@@ -4,7 +4,14 @@
  */
 
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { useUrlState, parseNumber, parseString, parseNullableBoolean } from '../../hooks/useSearchParamState.js';
+import {
+  useUrlState,
+  parseNumber,
+  parseString,
+  parseNullableBoolean,
+  parseBound,
+  parseList,
+} from '../../hooks/useSearchParamState.js';
 import { Button, Pagination, Toast, Input, Select, Empty, Tooltip, Banner, Dropdown } from '@douyinfe/semi-ui-19';
 import { IconSearch, IconArrowUp, IconArrowDown, IconDelete } from '@douyinfe/semi-icons';
 import { IconMore } from '../icons/StrokeIcons.jsx';
@@ -14,6 +21,7 @@ import ApplicationModal from '../../views/listings/components/ApplicationModal.j
 import { xhrDelete, xhrPost, errorMessage } from '../../services/xhr.js';
 import { useActions, useSelector } from '../../services/state/store.js';
 import { debounce, measuredPlaces } from '../../utils';
+import { commuteChoices } from '../transit/travelTimeFormat.js';
 import FilterSelect from './FilterSelect.jsx';
 import ListingsFilterPanel from './ListingsFilterPanel.jsx';
 import ActiveFilterChips from '../filters/ActiveFilterChips.jsx';
@@ -26,6 +34,8 @@ import {
   toListingsQuery,
   QUICK_FILTERS,
   quickFilterKeys,
+  hasMoneyBound,
+  CURRENCY_KEY,
 } from '../../services/listings/listingFilters.js';
 import ListingsGrid from '../grid/listings/ListingsGrid.jsx';
 import ListingsTable from '../table/ListingsTable.jsx';
@@ -37,6 +47,7 @@ import { useFinanceProfile } from '../../hooks/useFinanceProfile.js';
 import { useScrollRestoration } from '../../hooks/useScrollRestoration.js';
 import { formatEuro } from '../cards/chartTheme.js';
 import { affordabilityFilterHelp } from '../../services/finance/rentBasis.js';
+import { flagFor } from '../../services/countryFlags.js';
 import { subscribeJobEvents } from '../../services/sse/jobEvents.js';
 
 /**
@@ -57,6 +68,19 @@ const LISTINGS_URL_STATE = {
   dir: { defaultValue: 'desc', codec: parseString },
   q: { defaultValue: null, codec: parseString },
   watch: { defaultValue: null, codec: parseNullableBoolean },
+  // The key facts, each a lower and an upper bound, either of which may be missing.
+  pmin: { defaultValue: null, codec: parseBound },
+  pmax: { defaultValue: null, codec: parseBound },
+  qmin: { defaultValue: null, codec: parseBound },
+  qmax: { defaultValue: null, codec: parseBound },
+  smin: { defaultValue: null, codec: parseBound },
+  smax: { defaultValue: null, codec: parseBound },
+  rmin: { defaultValue: null, codec: parseBound },
+  rmax: { defaultValue: null, codec: parseBound },
+  place: { defaultValue: null, codec: parseList },
+  // The currency the price bounds are in. Written together with them, so a bookmarked price filter
+  // keeps meaning the same amount when the page later holds listings in more than one currency.
+  cur: { defaultValue: null, codec: parseString },
   job: { defaultValue: null, codec: parseString },
   active: { defaultValue: true, codec: parseNullableBoolean },
   provider: { defaultValue: null, codec: parseString },
@@ -92,7 +116,12 @@ const ListingsOverview = ({ onAddListing } = {}) => {
   const actions = useActions();
   const navigate = useNavigate();
   const sp = useSearchParams();
-  const { anyComplete: financeComplete, thresholds: financeThresholds } = useFinanceProfile();
+  const {
+    anyComplete: financeComplete,
+    thresholds: financeThresholds,
+    thresholdsByCountry,
+    listingRuleCountries,
+  } = useFinanceProfile();
 
   const viewMode = userSettings?.listings_view_mode ?? 'grid';
   const listingDeletionPref = userSettings?.listing_deletion_preference;
@@ -126,7 +155,7 @@ const ListingsOverview = ({ onAddListing } = {}) => {
   // control is not offered at all until there is something to measure from.
   // Place types count: somebody whose only entry is "a supermarket" still has travel times to
   // filter by, and hiding the control from them would be hiding their own data.
-  const hasAddresses = measuredPlaces(userSettings).length > 0;
+  const commuteOptions = useMemo(() => commuteChoices(measuredPlaces(userSettings)), [userSettings]);
 
   const activeFilterCount = countActiveFilters(values);
 
@@ -134,10 +163,25 @@ const ListingsOverview = ({ onAddListing } = {}) => {
   // ceilings it is measured against - both halves when the user set up both, because a mixed
   // listings page is judged by two different yardsticks at once, and for rents the warm ceiling
   // beside the cold one, which is what a rent quoted with the charges in it is held against.
-  const affordabilityHelp = useMemo(
-    () => affordabilityFilterHelp(financeThresholds, { t, locale, formatEuro }),
-    [financeThresholds, locale, t],
-  );
+  //
+  //
+  // Each listing is held against the ceilings of its own country's rules, so the help quotes those
+  // of every country the user's listings come from, each behind its flag when there are several.
+  const affordabilityHelp = useMemo(() => {
+    const countries = listingRuleCountries ?? [];
+    if (thresholdsByCountry == null || countries.length === 0) {
+      return affordabilityFilterHelp(financeThresholds, { t, locale, formatEuro });
+    }
+    if (countries.length === 1) {
+      return affordabilityFilterHelp(thresholdsByCountry[countries[0]], { t, locale, formatEuro });
+    }
+    return countries
+      .map(
+        (country) =>
+          `${flagFor(country)} ${affordabilityFilterHelp(thresholdsByCountry[country], { t, locale, formatEuro })}`,
+      )
+      .join(' ');
+  }, [financeThresholds, thresholdsByCountry, listingRuleCountries, locale, t]);
 
   // The one payload the page is described by. The bulk delete sends the same object, which is the
   // only reason the button can honestly claim to remove what is on screen.
@@ -319,6 +363,25 @@ const ListingsOverview = ({ onAddListing } = {}) => {
   // repeat them.
   const shownAsQuickFilter = quickFilterKeys(values);
 
+  const currencies = listingsData?.currencies ?? [];
+  // A price bound without a currency: a link made by hand, or a bound set while nothing in view had
+  // a price. Its chip already writes it in the most common currency of the selection, so the request
+  // takes that one on too, rather than being refused once the selection spans several.
+  const lacksCurrency = hasMoneyBound(values) && values[CURRENCY_KEY] == null;
+  const fallbackCurrency = currencies[0] ?? null;
+  useEffect(() => {
+    if (lacksCurrency && fallbackCurrency != null) {
+      setValues({ [CURRENCY_KEY]: fallbackCurrency });
+    }
+  }, [lacksCurrency, fallbackCurrency]);
+  const activeChips = describeActiveFilters(values, { t, jobs, providers, locale, currencies });
+  // What the bulk delete acts on, said in full: every filter, the quick ones too, and the search
+  // text, which narrows the set as much as any of them and has no chip of its own.
+  const deletionChips = [
+    ...(freeTextFilter ? [{ key: 'q', label: t('listings.filterSearchChip', { query: freeTextFilter }) }] : []),
+    ...activeChips,
+  ];
+
   return (
     <div className="listingsOverview">
       <div className="listingsOverview__toolbar">
@@ -433,10 +496,8 @@ const ListingsOverview = ({ onAddListing } = {}) => {
         </div>
 
         <ActiveFilterChips
-          chips={describeActiveFilters(values, { t, jobs, providers }).filter(
-            (chip) => !shownAsQuickFilter.has(chip.key),
-          )}
-          onRemove={(key) => setValues(clearFilter(key))}
+          chips={activeChips.filter((chip) => !shownAsQuickFilter.has(chip.key))}
+          onRemove={(key) => setValues(clearFilter(key, values))}
           onClearAll={() => setValues(clearAllFilters())}
         />
       </div>
@@ -449,9 +510,10 @@ const ListingsOverview = ({ onAddListing } = {}) => {
         jobs={jobs}
         providers={providers}
         availableProviders={listingsData?.availableProviders}
+        currencies={currencies}
         financeComplete={financeComplete}
         affordabilityHelp={affordabilityHelp}
-        hasAddresses={hasAddresses}
+        commuteOptions={commuteOptions}
         connectivityEnabled={generalSettings?.connectivityEnabled === true}
         onAffordabilityUsed={() => actions.tracking.trackPoi(pois.FINANCE_AFFORDABILITY_FILTER_USED)}
         onConnectivityFilterUsed={(kind) =>
@@ -567,6 +629,7 @@ const ListingsOverview = ({ onAddListing } = {}) => {
             ? t('listings.bulkDeleteHiddenMessage', { count: listingsData?.totalNumber || 0 })
             : t('listings.bulkDeleteMessage', { count: listingsData?.totalNumber || 0 })
         }
+        filters={deletionChips}
         onConfirm={confirmBulkDeletion}
         onCancel={() => setBulkDeleteVisible(false)}
       />

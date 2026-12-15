@@ -33,8 +33,16 @@ const FE_BLOCK = JSON.stringify({
 /** One page of listings, as the endpoint answers a read it lets through. */
 const LISTINGS = JSON.stringify({ maxPages: 1, results: [{ realEstate: { id: 1 } }] });
 
+// Clearcote starts no process and Puppeteer connects to nothing: `connect` hands back the scripted
+// browser, and the real `toProxySpec` reads the proxy url as it does in production.
 const { launchMock } = vi.hoisted(() => ({ launchMock: vi.fn() }));
-vi.mock('cloakbrowser/puppeteer', () => ({ launch: launchMock }));
+vi.mock('clearcote', async (importOriginal) => ({
+  toProxySpec: (await importOriginal()).toProxySpec,
+  serve: async () => ({ cdpUrl: 'http://127.0.0.1:9333', close: async () => {} }),
+  download: async () => '/cache/clearcote/chrome',
+  engineSupportsSwitch: () => true,
+}));
+vi.mock('puppeteer-core', () => ({ default: { connect: launchMock } }));
 
 // The api key and the proxy are read from the global settings; a real read would pull sqlite and
 // the config file into a suite that is about the browser path alone.
@@ -76,6 +84,8 @@ function scriptedBrowser(script) {
   const addressReads = [];
 
   const browser = {
+    close: async () => {},
+    newPage: async () => ({ authenticate: async () => {} }),
     createBrowserContext: async () => ({
       newPage: async () => {
         const read = { auth: null, cookies: [] };

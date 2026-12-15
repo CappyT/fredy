@@ -133,7 +133,8 @@ describe('calculate_financing for a rental', () => {
 });
 
 describe('list_listings across currencies', () => {
-  // The tool has no currency parameter, so "select one currency" is nothing a model can act on.
+  // A refusal the model can act on names the parameters that get it there: the currency, or what
+  // narrows the search to listings in one.
   it('answers a price range it cannot apply with what to narrow by, not a thrown error', async () => {
     queryListings.mockImplementationOnce(() => {
       throw new MixedCurrencyError();
@@ -144,7 +145,7 @@ describe('list_listings across currencies', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('**Tool:** list_listings');
     expect(textOf(result)).toContain('Set currency');
-    expect(textOf(result)).toContain('jobId or provider');
+    expect(textOf(result)).toContain('jobId, provider or places');
   });
 
   // One job can hold betterhomes.de and betterhomes.ch, which jobId and provider cannot tell apart.
@@ -152,5 +153,61 @@ describe('list_listings across currencies', () => {
     await callTool('list_listings', { jobId: 'job-1', provider: 'betterhomes', maxPrice: 2000, currency: 'CHF' });
 
     expect(queryListings.mock.calls.at(-1)[0]).toMatchObject({ currencyFilter: 'CHF', maxPrice: 2000 });
+  });
+});
+
+describe('calculate_financing follows the listing’s country', () => {
+  const dutchHousehold = { ...HOUSEHOLD, financing: { equity: 40000, scenarios: [{ annualRate: 3.8 }] } };
+
+  // A Dutch listing gets the Dutch answer: kosten koper, a 30-year annuity, the net cost.
+  it('answers a Dutch listing with kosten koper, the term and the net cost after the deduction', async () => {
+    getUserSettings.mockReturnValue({ finance_profile: dutchHousehold });
+    getListingById.mockReturnValue({
+      id: 'nl1',
+      provider: 'funda',
+      title: 'Appartement',
+      price: 400000,
+      currency: 'EUR',
+      dealType: 'buy',
+    });
+
+    const md = textOf(await callTool('calculate_financing', { listingId: 'nl1' }));
+
+    expect(md).toContain('Net monthly cost **');
+    expect(md).toContain('- **Overdrachtsbelasting:** 8.000 EUR');
+    expect(md).toContain('annuity over 30 years');
+    expect(md).toContain('- **Mortgage interest deduction (first month):**');
+    expect(md).not.toContain('Grunderwerbsteuer');
+  });
+
+  // Neither the country setting nor the calculator's rules reach a listing of another country.
+  it('keeps a German listing on the German rules for a user who models Dutch purchases', async () => {
+    getUserSettings.mockReturnValue({
+      country: 'nl',
+      finance_profile: { ...HOUSEHOLD, rulesCountry: 'nl', financing: { equity: 80000, bundesland: 'NW' } },
+    });
+    getListingById.mockReturnValue({
+      id: 'de1',
+      provider: 'immowelt',
+      title: 'Wohnung',
+      price: 400000,
+      currency: 'EUR',
+      dealType: 'buy',
+    });
+
+    const md = textOf(await callTool('calculate_financing', { listingId: 'de1' }));
+
+    expect(md).toContain('Monthly rate **');
+    expect(md).toContain('- **Grunderwerbsteuer:** 26.000 EUR');
+    expect(md).toContain('% Tilgung');
+    expect(md).not.toContain('Overdrachtsbelasting');
+  });
+
+  it('prices a bare purchase with the calculator’s rules, or the ones asked for', async () => {
+    getUserSettings.mockReturnValue({ finance_profile: { ...dutchHousehold, rulesCountry: 'nl' } });
+    expect(textOf(await callTool('calculate_financing', { purchasePrice: 400000 }))).toContain('Overdrachtsbelasting');
+    expect(textOf(await callTool('calculate_financing', { purchasePrice: 400000, rules: 'de' }))).toContain(
+      'Grunderwerbsteuer',
+    );
   });
 });

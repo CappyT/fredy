@@ -69,6 +69,7 @@ export const EXECUTION_FIELDS = [
   'interval',
   'workingHours',
   'proxyUrl',
+  'browserCdpUrl',
   'capsolverApiKey',
   'priceTrackingEnabled',
   'priceCheckIntervalDays',
@@ -119,6 +120,7 @@ function toForm(settings) {
       timeZone: settings?.workingHours?.timeZone ?? null,
     },
     proxyUrl: settings?.proxyUrl ?? '',
+    browserCdpUrl: settings?.browserCdpUrl ?? '',
     capsolverApiKey: settings?.capsolverApiKey ?? '',
     priceTrackingEnabled: settings?.priceTrackingEnabled === true,
     priceCheckIntervalDays: settings?.priceCheckIntervalDays ?? 7,
@@ -270,6 +272,7 @@ export function useAdminSettings(settings) {
         payload.priceCheckLimitPerRun = Number(form.priceCheckLimitPerRun);
         payload.priceChangeThresholdPercent = Number(form.priceChangeThresholdPercent);
         payload.proxyUrl = form.proxyUrl?.trim() ?? '';
+        payload.browserCdpUrl = form.browserCdpUrl?.trim() ?? '';
         payload.capsolverApiKey = form.capsolverApiKey?.trim() ?? '';
       }
 

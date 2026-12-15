@@ -164,6 +164,13 @@ const RECORDED_SEARCHES = [
     'https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD08FR31096&priceMin=500&priceMax=1000',
     { min: 500, max: 1000 },
   ],
+  // Both recorded with a 1000-2000 € filter, which is a band Amsterdam actually has adverts in.
+  [
+    'funda',
+    'https://www.funda.nl/zoeken/huur?selected_area=amsterdam&price=1000-2000&sort=publish_date_sort_order_desc',
+    { min: 1000, max: 2000 },
+  ],
+  ['pararius', 'https://www.pararius.nl/huurwoningen/amsterdam/1000-2000', { min: 1000, max: 2000 }],
 ];
 
 /**
@@ -184,6 +191,9 @@ const NO_RANGE_IN_URL = [
     'https://www.imaxx.de/immobilien/?post_type=immomakler_object&radius=1&vermarktungsart%5B0%5D=kauf&typ%5B0%5D=wohnung',
   ],
   ['inberlinwohnen', 'https://inberlinwohnen.de/wohnungsfinder/'],
+  // Kamernet does carry a rent ceiling in the URL, but as a bracket code (`maxRent=5` is "up to
+  // €500"), not as an amount, so it is deliberately not read.
+  ['kamernet', 'https://kamernet.nl/huren/huurwoningen-amsterdam?maxRent=5'],
   // Not recorded: this portal is read through its mobile API, and the provider translates only the
   // path of the pasted URL into a query, so no price band ever comes off it.
   ['immoscout24ch', 'https://www.immoscout24.ch/de/immobilien/mieten/wohnung/ort-zuerich'],

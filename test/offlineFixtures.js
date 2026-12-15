@@ -6,6 +6,7 @@
 import { readFile } from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { EMPTY_PAGE, routeFixture } from '../tools/testFixtures/providers/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, 'testFixtures');
@@ -163,6 +164,24 @@ function providerFromExtractorName(options) {
 }
 
 /**
+ * The recording a provider's fixture module routes a url to (see
+ * `tools/testFixtures/providers/index.js`): the file's content, an empty page for a page past the
+ * end of the recording, or undefined for a provider without a module.
+ *
+ * @param {string|undefined} providerName The provider the url's host belongs to.
+ * @param {URL} url Already parsed by the caller.
+ * @returns {Promise<string|undefined>}
+ */
+async function readRoutedFixture(providerName, url) {
+  const routed = routeFixture(providerName, url);
+  if (routed === undefined) return undefined;
+  if (routed === EMPTY_PAGE) return '';
+  const content = await tryReadFile(path.join(FIXTURES_DIR, routed));
+  if (content == null) throw new Error(`Missing fixture: ${routed}`);
+  return content;
+}
+
+/**
  * Returns fixture HTML for the given URL by mapping hostname → provider name,
  * then distinguishing list vs detail pages by comparing the URL path against
  * the configured list URL path from testProvider.json.
@@ -172,20 +191,21 @@ function providerFromExtractorName(options) {
  * @returns {Promise<string|null>} the fixture content or null when none is available
  */
 export async function readFixture(url, options) {
-  let hostname, pathname;
+  let parsed;
   try {
-    const parsed = new URL(url);
-    hostname = parsed.hostname;
-    pathname = parsed.pathname;
+    parsed = new URL(url);
   } catch {
     return null;
   }
+  const { hostname, pathname } = parsed;
 
   if (IDEALISTA_PAGES[hostname] != null) {
     return tryReadFile(path.join(FIXTURES_DIR, IDEALISTA_PAGES[hostname]));
   }
 
   const providerName = hostnameToProvider[hostname];
+  const routed = await readRoutedFixture(providerName, parsed);
+  if (routed !== undefined) return routed;
   if (!providerName) {
     // aggregators link to partner portals, so their detail fixture sits under an unknown hostname
     const detailProvider = providerFromExtractorName(options);
@@ -254,6 +274,8 @@ const FETCHED_PAGE_HOSTS = [
   'www.idealista.pt',
   'tecnocasa.it',
   'tecnorete.it',
+  // Answered by its fixture module through readFixture, like the extractor-read providers.
+  'kamernet.nl',
 ];
 
 /** The app's api, on any of its three national hosts. `<cc>` follows the version in every path. */
